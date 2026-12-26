@@ -3,7 +3,7 @@ import SwiftUI
 
 // MARK: - окно
 
-/// окно настроек живёт отдельно от меню-бара и создаётся один раз.
+/// окно настроек живёт отдельно от меню-бара и освобождает превью при закрытии.
 /// вкладки сверху это стандартный стиль настроек macOS: тулбар со стилем preference
 /// система рисует и подсвечивает сама
 @MainActor
@@ -70,6 +70,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate, NSToolbarDeleg
     /// оставив закрывать её только мышью
     func windowWillClose(_ notification: Notification) {
         let closing = notification.object as? NSWindow
+        if closing === window {
+            (closing?.contentView as? NSScrollView)?.documentView = nil
+            hosting = nil
+            window = nil
+            effects = nil
+            updates = nil
+        }
         let others = NSApp.windows.contains {
             $0 !== closing && $0.isVisible && $0.canBecomeKey
         }

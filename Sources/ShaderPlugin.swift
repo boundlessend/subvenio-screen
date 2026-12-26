@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// уровень рендеринга из PLAN.md: 1 гамма-LUT, 2 alpha-оверлей, 3 захват экрана
@@ -112,6 +111,10 @@ enum PluginError: LocalizedError {
     case alreadyInstalled(plugin: String)
     case manifestMissing(plugin: String)
     case manifestUnreadable(plugin: String, underlying: Error)
+    case folderUnreadable(plugin: String, underlying: Error)
+    case sourceUnreadable(plugin: String, underlying: Error)
+    case gammaParameters(plugin: String)
+    case duplicateParameter(plugin: String, name: String)
     case sourceMissing(plugin: String)
     case gammaSettingsMissing(plugin: String)
     case invalidGammaTint(plugin: String, count: Int)
@@ -146,6 +149,14 @@ enum PluginError: LocalizedError {
                 format: String(localized: "%@: manifest is unreadable - %@"),
                 plugin, underlying.localizedDescription
             )
+        case let .folderUnreadable(plugin, underlying):
+            return String(format: String(localized: "%@: could not read folder - %@"), plugin, underlying.localizedDescription)
+        case let .sourceUnreadable(plugin, underlying):
+            return String(format: String(localized: "%@: could not read shader.metal - %@"), plugin, underlying.localizedDescription)
+        case let .gammaParameters(plugin):
+            return String(format: String(localized: "%@: level 1 does not support parameters"), plugin)
+        case let .duplicateParameter(plugin, name):
+            return String(format: String(localized: "%@: duplicate parameter name \"%@\""), plugin, name)
         case let .sourceMissing(plugin):
             return String(
                 format: String(localized: "%@: there is no shader.metal next to the manifest"),
@@ -211,6 +222,10 @@ enum PluginError: LocalizedError {
         case let .alreadyInstalled(plugin),
              let .manifestMissing(plugin),
              let .manifestUnreadable(plugin, _),
+             let .folderUnreadable(plugin, _),
+             let .sourceUnreadable(plugin, _),
+             let .gammaParameters(plugin),
+             let .duplicateParameter(plugin, _),
              let .sourceMissing(plugin),
              let .gammaSettingsMissing(plugin),
              let .invalidGammaTint(plugin, _),
@@ -232,137 +247,6 @@ enum PluginError: LocalizedError {
 func shadersDirectory() -> URL {
     let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     return support.appendingPathComponent("SubvenioScreen/Shaders", isDirectory: true)
-}
-
-/// отпечаток содержимого пресета: имена файлов и их байты по порядку.
-/// по нему видно, трогал ли пользователь то, что мы положили
-func pluginDigest(_ directory: URL) -> String? {
-    guard let files = try? FileManager.default.contentsOfDirectory(
-        at: directory,
-        includingPropertiesForKeys: nil,
-        options: [.skipsHiddenFiles]
-    ) else { return nil }
-
-    var hasher = SHA256()
-    for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-        guard let data = try? Data(contentsOf: file) else { return nil }
-        hasher.update(data: Data(file.lastPathComponent.utf8))
-        hasher.update(data: data)
-    }
-    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-}
-
-/// отпечаток переживает удаление пресета намеренно: по нему отличают папку, которую
-/// человек выбросил, от той, которая ещё ни разу не ставилась, и без него удалённый
-/// встроенный пресет возвращался бы на каждом запуске
-private func installedDigestKey(_ identifier: String) -> String {
-    "bundled.\(identifier).digest"
-}
-
-/// отпечаток мог не сосчитаться: подкаталог внутри пресета или нечитаемый файл.
-/// записывать в этом случае нечего, а `set(nil:)` не пишет пустое значение,
-/// а удаляет ключ, после чего пресет навсегда считается правленым
-private func rememberDigest(of directory: URL, as identifier: String, in defaults: UserDefaults) {
-    guard let digest = pluginDigest(directory) else {
-        Log.plugins.error("could not fingerprint \(identifier, privacy: .public)")
-        return
-    }
-    defaults.set(digest, forKey: installedDigestKey(identifier))
-}
-
-/// подменяет папку пресета целиком: копия готовится рядом и встаёт на место одним
-/// движением. удаление перед копированием оставляло человека вовсе без пресета,
-/// если копирование обрывалось на середине
-private func replacePlugin(at destination: URL, with source: URL) throws {
-    let manager = FileManager.default
-    guard manager.fileExists(atPath: destination.path) else {
-        try manager.copyItem(at: source, to: destination)
-        return
-    }
-    let staging = destination
-        .deletingLastPathComponent()
-        .appendingPathComponent(".\(destination.lastPathComponent).incoming")
-    try? manager.removeItem(at: staging)
-    try manager.copyItem(at: source, to: staging)
-    do {
-        _ = try manager.replaceItemAt(destination, withItemAt: staging)
-    } catch {
-        try? manager.removeItem(at: staging)
-        throw error
-    }
-}
-
-/// копирует недостающие встроенные пресеты и обновляет те, которых пользователь не касался.
-/// без обновления исправленный шейдер новой версии не доезжал бы до тех, у кого папка уже
-/// есть; правки узнаются по отпечатку, записанному в момент установки, и остаются на месте
-func installBundledPlugins(
-    into directory: URL,
-    from bundle: Bundle = .main,
-    defaults: UserDefaults = .standard
-) throws {
-    guard let bundled = bundle.url(forResource: "Shaders", withExtension: nil) else {
-        throw CocoaError(.fileNoSuchFile)
-    }
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-
-    let entries = try FileManager.default.contentsOfDirectory(
-        at: bundled,
-        includingPropertiesForKeys: nil,
-        options: [.skipsHiddenFiles]
-    )
-    for entry in entries {
-        let identifier = entry.lastPathComponent
-        let destination = directory.appendingPathComponent(identifier)
-        let key = installedDigestKey(identifier)
-
-        guard FileManager.default.fileExists(atPath: destination.path) else {
-            // отпечаток есть, а папки нет: пресет удалили руками, и это выбор,
-            // а не пропажа. класть его обратно на каждый запуск значило бы спорить
-            // с человеком; вернуть все встроенные умеет кнопка в настройках
-            guard defaults.string(forKey: key) == nil else { continue }
-            try FileManager.default.copyItem(at: entry, to: destination)
-            rememberDigest(of: destination, as: identifier, in: defaults)
-            continue
-        }
-
-        let onDisk = pluginDigest(destination)
-        guard let installed = defaults.string(forKey: key) else {
-            // пресет приехал версией приложения, которая отпечатков ещё не вела:
-            // считаем его правленым и запоминаем как есть, чтобы дальше механизм работал
-            rememberDigest(of: destination, as: identifier, in: defaults)
-            continue
-        }
-        // пресет правил пользователь, либо он уже совпадает со встроенным
-        guard onDisk == installed, pluginDigest(entry) != installed else { continue }
-
-        try replacePlugin(at: destination, with: entry)
-        rememberDigest(of: destination, as: identifier, in: defaults)
-        Log.plugins.info("bundled preset updated: \(identifier, privacy: .public)")
-    }
-}
-
-/// возвращает встроенные пресеты к виду, в котором они приехали с приложением.
-/// вызывается только по явной просьбе: правки пользователя здесь теряются
-func restoreBundledPlugins(
-    into directory: URL,
-    from bundle: Bundle = .main,
-    defaults: UserDefaults = .standard
-) throws {
-    guard let bundled = bundle.url(forResource: "Shaders", withExtension: nil) else {
-        throw CocoaError(.fileNoSuchFile)
-    }
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-
-    let entries = try FileManager.default.contentsOfDirectory(
-        at: bundled,
-        includingPropertiesForKeys: nil,
-        options: [.skipsHiddenFiles]
-    )
-    for entry in entries {
-        let destination = directory.appendingPathComponent(entry.lastPathComponent)
-        try replacePlugin(at: destination, with: entry)
-        rememberDigest(of: destination, as: entry.lastPathComponent, in: defaults)
-    }
 }
 
 /// заготовка своего пресета: рабочий шейдер уровня 2 с одним ползунком.
@@ -404,10 +288,10 @@ fragment float4 overlay_fragment(VertexOut in [[stage_in]],
 /// всё равно не прочитает
 func installDroppedPlugin(_ folder: URL, into directory: URL) throws {
     let name = folder.lastPathComponent
-    let loaded = loadPlugins(from: folder.deletingLastPathComponent())
-    guard loaded.plugins.contains(where: { $0.identifier == name }) else {
-        throw PluginError.manifestMissing(plugin: name)
+    guard folder.isFileURL, !name.hasPrefix("."), !name.isEmpty, name != "/" else {
+        throw CocoaError(.fileReadInvalidFileName)
     }
+    _ = try loadPlugin(from: folder).get()
     let destination = directory.appendingPathComponent(name)
     guard !FileManager.default.fileExists(atPath: destination.path) else {
         throw PluginError.alreadyInstalled(plugin: name)
@@ -442,55 +326,63 @@ func createPresetFromTemplate(in directory: URL) throws -> URL {
     return destination
 }
 
-/// сканирует папку с плагинами; битые плагины возвращаются ошибками, а не выбрасываются молча
-func loadPlugins(from directory: URL) -> (plugins: [ShaderPlugin], errors: [PluginError]) {
-    let entries = (try? FileManager.default.contentsOfDirectory(
-        at: directory,
-        includingPropertiesForKeys: [.isDirectoryKey],
-        options: [.skipsHiddenFiles]
-    )) ?? []
+func loadPlugin(from directory: URL) -> Result<ShaderPlugin, PluginError> {
+    let name = directory.lastPathComponent
+    let manifest: ShaderManifest
+    do {
+        let data = try Data(contentsOf: directory.appendingPathComponent("manifest.json"))
+        manifest = try JSONDecoder().decode(ShaderManifest.self, from: data)
+    } catch CocoaError.fileReadNoSuchFile {
+        return .failure(.manifestMissing(plugin: name))
+    } catch {
+        return .failure(.manifestUnreadable(plugin: name, underlying: error))
+    }
+    return pluginKind(manifest: manifest, directory: directory).map {
+        ShaderPlugin(manifest: manifest, kind: $0, identifier: name)
+    }
+}
 
+struct PluginCatalog {
     var plugins: [ShaderPlugin] = []
     var errors: [PluginError] = []
+    var isComplete = true
+}
 
+/// при ошибке обхода неполный каталог нельзя использовать для очистки настроек
+func loadPlugins(from directory: URL) -> PluginCatalog {
+    var catalog = PluginCatalog()
+    let entries: [URL]
+    do {
+        entries = try FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )
+    } catch {
+        catalog.errors.append(.folderUnreadable(plugin: directory.lastPathComponent, underlying: error))
+        catalog.isComplete = false
+        return catalog
+    }
     for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-        // файлы рядом с пресетами не наше дело, а вот папка без манифеста это
-        // почти всегда распакованный лишним уровнем архив: молчать о ней значит
-        // оставить человека смотреть на меню, в котором ничего не изменилось
-        guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else {
-            continue
-        }
-        let manifestURL = entry.appendingPathComponent("manifest.json")
-        guard FileManager.default.fileExists(atPath: manifestURL.path) else {
-            errors.append(.manifestMissing(plugin: entry.lastPathComponent))
-            continue
-        }
-
         do {
-            let manifest = try JSONDecoder().decode(
-                ShaderManifest.self,
-                from: Data(contentsOf: manifestURL)
-            )
-            switch pluginKind(manifest: manifest, directory: entry) {
-            case let .success(kind):
-                plugins.append(
-                    ShaderPlugin(manifest: manifest, kind: kind, identifier: entry.lastPathComponent)
-                )
-            case let .failure(error):
-                errors.append(error)
+            guard let isDirectory = try entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory else {
+                throw CocoaError(.fileReadUnknown)
             }
+            guard isDirectory else { continue }
         } catch {
-            errors.append(.manifestUnreadable(plugin: entry.lastPathComponent, underlying: error))
+            catalog.errors.append(.folderUnreadable(plugin: entry.lastPathComponent, underlying: error))
+            catalog.isComplete = false
+            continue
+        }
+        switch loadPlugin(from: entry) {
+        case let .success(plugin): catalog.plugins.append(plugin)
+        case let .failure(error): catalog.errors.append(error)
         }
     }
-
-    // порядок в списке задаёт видимое имя, а не имя папки: "Phosphor Terminal"
-    // лежит в AmberTerminal и без этого встаёт первым ни по какому видимому признаку.
-    // localizedStandardCompare ставит "1-bit Dither" перед буквами, как это делает Finder
-    let sorted = plugins.sorted {
+    catalog.plugins.sort {
         $0.manifest.name.localizedStandardCompare($1.manifest.name) == .orderedAscending
     }
-    return (sorted, errors)
+    return catalog
 }
 
 private func pluginKind(
@@ -499,6 +391,9 @@ private func pluginKind(
 ) -> Result<PluginKind, PluginError> {
     switch manifest.level {
     case .gammaLUT:
+        guard manifest.parameters?.isEmpty != false else {
+            return .failure(.gammaParameters(plugin: manifest.name))
+        }
         guard let gamma = manifest.gamma else {
             return .failure(.gammaSettingsMissing(plugin: manifest.name))
         }
@@ -512,8 +407,13 @@ private func pluginKind(
 
     case .overlay, .capture:
         let sourceURL = directory.appendingPathComponent("shader.metal")
-        guard let source = try? String(contentsOf: sourceURL, encoding: .utf8) else {
+        let source: String
+        do {
+            source = try String(contentsOf: sourceURL, encoding: .utf8)
+        } catch CocoaError.fileReadNoSuchFile {
             return .failure(.sourceMissing(plugin: manifest.name))
+        } catch {
+            return .failure(.sourceUnreadable(plugin: manifest.name, underlying: error))
         }
         let parameters = manifest.parameters ?? []
         guard parameters.count <= maxShaderParameters else {
@@ -531,7 +431,11 @@ private func pluginKind(
 /// манифест пишет человек, поэтому это граница доверия: имя уходит в #define шейдера,
 /// а границы уходят в диапазон слайдера, который падает при min больше max
 private func validate(_ parameters: [ShaderParameter], of plugin: String) -> PluginError? {
+    var names = Set<String>()
     for parameter in parameters {
+        guard names.insert(parameter.name).inserted else {
+            return .duplicateParameter(plugin: plugin, name: parameter.name)
+        }
         guard isIdentifier(parameter.name) else {
             return .invalidParameterName(plugin: plugin, name: parameter.name)
         }

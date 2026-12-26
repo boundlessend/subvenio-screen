@@ -5,54 +5,68 @@ import Foundation
 /// ползунка иначе пишет UserDefaults шестьдесят раз в секунду
 @MainActor
 final class PluginSettings {
-    private var pending: [String: [Float]] = [:]
+    private let defaults: UserDefaults
+    private let bundled: URL?
+    private var pending: [String: [String: Double]] = [:]
     private var flushTimer: Timer?
 
-    /// пользовательские значения, иначе умолчания манифеста.
-    /// длина сверяется и у отложенных значений тоже: манифест правят на диске,
-    /// и набор ползунков у пресета меняется под уже накопленной пачкой
-    func parameters(for plugin: ShaderPlugin) -> [Float] {
-        let defaults = plugin.defaultParameters
-        if let pending = pending[plugin.identifier], pending.count == defaults.count {
-            return pending
-        }
-        let stored = UserDefaults.standard.array(forKey: parametersKey(plugin.identifier)) as? [Double]
-        guard let stored, stored.count == defaults.count else {
-            return defaults
-        }
-        return stored.map(Float.init)
+    init(defaults: UserDefaults = .standard, bundled: URL? = Bundle.main.url(forResource: "Shaders", withExtension: nil)) {
+        self.defaults = defaults
+        self.bundled = bundled
     }
 
-    /// весь набор значений после правки, или nil если такого ползунка у пресета нет
+    /// у старых массивов нет имён, поэтому переносим их только при известном порядке
+    private func storedValues(for plugin: ShaderPlugin) -> [String: Double] {
+        let key = parametersKey(plugin.identifier)
+        if let values = defaults.dictionary(forKey: key) as? [String: Double] { return values }
+        guard let old = defaults.array(forKey: key) as? [Double],
+              let folder = bundled?.appendingPathComponent(plugin.identifier),
+              case let .success(original) = loadPlugin(from: folder),
+              let names = original.manifest.parameters?.map(\.name),
+              names.count == old.count, names == plugin.manifest.parameters?.map(\.name) else { return [:] }
+        let values = Dictionary(uniqueKeysWithValues: zip(names, old))
+        defaults.set(values, forKey: key)
+        return values
+    }
+
+    func parameters(for plugin: ShaderPlugin) -> [Float] {
+        guard let parameters = plugin.manifest.parameters, !parameters.isEmpty else { return [] }
+        let values = pending[plugin.identifier] ?? storedValues(for: plugin)
+        return parameters.map { parameter in
+            guard let value = values[parameter.name], value.isFinite else { return parameter.default }
+            return min(max(Float(value), parameter.min), parameter.max)
+        }
+    }
+
     func setParameter(_ value: Float, at index: Int, for plugin: ShaderPlugin) -> [Float]? {
-        var values = parameters(for: plugin)
-        guard values.indices.contains(index) else { return nil }
-        values[index] = value
-        pending[plugin.identifier] = values
+        guard value.isFinite, let parameters = plugin.manifest.parameters, parameters.indices.contains(index) else { return nil }
+        var values = self.parameters(for: plugin)
+        values[index] = min(max(value, parameters[index].min), parameters[index].max)
+        pending[plugin.identifier] = Dictionary(uniqueKeysWithValues: zip(parameters.map(\.name), values.map(Double.init)))
         scheduleFlush()
         return values
     }
 
     func resetParameters(for plugin: ShaderPlugin) {
         pending[plugin.identifier] = nil
-        UserDefaults.standard.removeObject(forKey: parametersKey(plugin.identifier))
+        defaults.removeObject(forKey: parametersKey(plugin.identifier))
     }
 
     /// курсор внутри кадра на уровне 3 отстаёт на всю задержку пайплайна,
     /// поэтому по умолчанию его рисует система поверх эффекта
     func showsCursor(for plugin: ShaderPlugin) -> Bool {
-        UserDefaults.standard.bool(forKey: cursorKey(plugin.identifier))
+        defaults.bool(forKey: cursorKey(plugin.identifier))
     }
 
     func setShowsCursor(_ value: Bool, for plugin: ShaderPlugin) {
-        UserDefaults.standard.set(value, forKey: cursorKey(plugin.identifier))
+        defaults.set(value, forKey: cursorKey(plugin.identifier))
     }
 
     func flush() {
         flushTimer?.invalidate()
         flushTimer = nil
         for (identifier, values) in pending {
-            UserDefaults.standard.set(values.map(Double.init), forKey: parametersKey(identifier))
+            defaults.set(values, forKey: parametersKey(identifier))
         }
         pending.removeAll()
     }
@@ -65,7 +79,6 @@ final class PluginSettings {
         // ключи пресета, папку которого только что удалили
         pending = pending.filter { live.contains($0.key) }
 
-        let defaults = UserDefaults.standard
         let domain = Bundle.main.bundleIdentifier.flatMap {
             defaults.persistentDomain(forName: $0)
         } ?? [:]

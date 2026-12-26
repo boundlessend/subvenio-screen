@@ -178,18 +178,12 @@ tinted is worse, so this is accepted and recorded rather than worked around.
 
 ### 19. Bundled presets are updated by fingerprint, not by version number
 
-A
-preset is copied into the user's folder once, and a fix shipped later has to
-reach the copy: the noise bug of 1.0.1 would otherwise still be sitting in
-every folder created before it. On each launch the app compares a SHA-256 of
-the folder's contents with the one recorded when it installed that preset. A
-match means nobody edited it and it can be replaced; a mismatch means the
-user's work is in there and it is left alone. A version field in the manifest
-would need every preset author to maintain it honestly, and would still not
-tell edited copies from untouched ones. A recorded fingerprint with no folder
-behind it means the preset was deleted on purpose, so it is not put back:
-otherwise a preset nobody wants returns on every launch, and the only way to
-be rid of it is to break it.
+An installed fingerprint is trusted only if the app recorded it from a bundled
+copy. Version 2.1.0 sometimes recorded user content. For an older installation
+we recognise an exact match to the current bundle or a known prior version of a
+changed preset. Unknown contents stay untouched. A missing folder with an
+installation record stays deleted until an explicit restore. Replacements use a
+unique staging directory owned by the current operation.
 
 ### 6. Cursor and system elements
 
@@ -250,10 +244,17 @@ A manual check does show its error, because that one was asked for.
 
 ### 10. Load budget
 
-No fixed CPU/GPU percentage up front. The levers are
-exposed instead: capture buffer scale and a frame rate cap, both global
-settings rather than per-preset, because they describe the machine and not
-the effect.
+The capture pool requests four surfaces at up to 60 fps and five above that.
+One frame can be on the GPU and one can wait. A newer arrival replaces the
+waiting frame, so the final change survives a temporary stall. Changing capture
+scale, cursor or rate updates the existing stream. Changing display geometry
+also refreshes its filter. The overlay window must be found in the exclusion
+list before capture can begin.
+
+Film Grain and Dust & Scratches use discrete time steps. The renderer skips
+duplicate steps only when the installed source matches the bundled shader.
+The preview uses the same rule. A change to parameters or geometry forces
+a redraw. VHS keeps its continuous animation.
 
 ### 11. Errors reach the user through the menu bar
 
@@ -264,14 +265,13 @@ onboarding and the detail behind a status item.
 
 ### 12. Concurrency
 
-`SWIFT_STRICT_CONCURRENCY = targeted`, and the UI layer is
-isolated for real: `AppDelegate`, `EffectController` and `OverlayController`
-are `@MainActor`. Capture frames arrive on the ScreenCaptureKit queue and
-reach the main thread through `DispatchQueue.main.async` plus
-`MainActor.assumeIsolated` - the queue preserves frame order, `Task` does
-not. `@unchecked Sendable` is left only where the boundary is held by a
-contract rather than by the compiler: `CapturedFrame`, `CaptureController`
-and `FrameSink`.
+AppKit and stream ownership stay on the main actor. Each activation has a
+generation that rejects stale results. A paused capture keeps its view and
+settings but discards its stream. Leaving the capture mode discards the session.
+One task per preset revision compiles Metal outside the main actor. The cache
+checks the device, shader text and ordered parameter names. A serial rendering
+queue acquires drawables and submits commands. It retains the frame until GPU
+completion. The settings window releases its view tree on close.
 
 ### 13. Deployment target macOS 14
 
@@ -455,18 +455,12 @@ not free here:
 
 ## Testing strategy
 
-Unit tests cover only the deterministic parts: gamma table generation, manifest
-validation and the uniform buffer layout. Everything else here is rendering, and
-rendering is checked against the system rather than against a mock - the tools
-for that are listed in [DEVELOPMENT.md](DEVELOPMENT.md#layout).
-
-Two exceptions earn their place. Installing the bundled presets is the only code
-that writes into a folder somebody else owns, and a mistake there wipes work
-silently, so its five cases are covered against a temporary defaults domain and
-a directory standing in for the bundle. And every bundled shader is compiled
-through the real prelude, because a shader is otherwise only compiled when
-someone turns the preset on - which is too late to find out in a release. The
-same test insists each preset has a description in the current language.
+Tests cover gamma and uniforms, preset installation and migration, window
+tracking, stream cancellation, clock steps, cache invalidation and Metal
+pixels. A controlled driver supplies start and failure events without taking
+a screen recording. Metal tests report a skip when no device is available.
+Use a real display for permissions, sleep, Space transitions and end-to-end
+latency. See DEVELOPMENT.md for the measurement procedure.
 
 SwiftLint runs in CI with `--strict`. Its default rules were already silent on
 this code, so nothing was reshaped to satisfy it; the handful of rules turned

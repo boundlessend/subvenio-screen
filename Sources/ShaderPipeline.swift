@@ -155,27 +155,22 @@ func makePipeline(device: MTLDevice, plugin: ShaderPlugin) throws -> MTLRenderPi
     }
 }
 
-/// скомпилированные пайплайны переживают переключение пресета: компиляция стоит
-/// сотни миллисекунд, и без кеша перебор списка в настройках платит их на каждом шаге.
-/// ключ включает исходник, поэтому правка shader.metal на диске даёт новый пайплайн,
-/// а не поднимает прежний из кеша.
-///
-/// кеш один на приложение: превью и оверлей показывают один и тот же шейдер, и
-/// раздельные кеши компилировали каждый пресет дважды и чистились по-разному.
-/// изоляция главным актором выражена типом, а не соглашением: и оверлей, и вью
-/// превью живут на нём, так что цена нулевая, а на Swift 6 это условие проверки
+/// одно задание на редакцию шейдера для превью и экрана
 @MainActor
 final class PipelineCache {
     static let shared = PipelineCache()
 
-    private struct Key: Hashable {
-        let identifier: String
+    private struct Entry {
+        let device: ObjectIdentifier
         let source: String
+        let names: [String]
+        let task: Task<MTLRenderPipelineState, Error>
     }
 
-    private var pipelines: [Key: MTLRenderPipelineState] = [:]
+    private var entries: [String: Entry] = [:]
 
-    func pipeline(for plugin: ShaderPlugin, device: MTLDevice) throws -> MTLRenderPipelineState {
+    func pipeline(for plugin: ShaderPlugin, device: MTLDevice) async throws -> MTLRenderPipelineState {
+        try Task.checkCancellation()
         let source: String
         switch plugin.kind {
         case let .overlay(text), let .capture(text):
@@ -183,21 +178,60 @@ final class PipelineCache {
         case .gamma:
             throw PluginError.unsupportedLevel(plugin: plugin.manifest.name, level: .gammaLUT)
         }
-
-        let key = Key(identifier: plugin.identifier, source: source)
-        if let cached = pipelines[key] {
-            return cached
+        let names = plugin.manifest.parameters?.map(\.name) ?? []
+        let id = plugin.identifier
+        let deviceID = ObjectIdentifier(device)
+        if let entry = entries[id], entry.device == deviceID, entry.names == names, entry.source == source {
+            return try await entry.task.value
         }
-        let pipeline = try makePipeline(device: device, plugin: plugin)
-        // прежняя редакция того же пресета больше не нужна
-        pipelines = pipelines.filter { $0.key.identifier != plugin.identifier }
-        pipelines[key] = pipeline
-        return pipeline
+
+        // отмена одного потребителя не прерывает компиляцию для второго
+        let task = Task.detached(priority: .userInitiated) {
+            try makePipeline(device: device, plugin: plugin)
+        }
+        entries[id] = Entry(device: deviceID, source: source, names: names, task: task)
+        do {
+            return try await task.value
+        } catch {
+            if entries[id]?.task == task { entries[id] = nil }
+            throw error
+        }
     }
 
-    /// пресеты пропали с диска: их пайплайны больше не нужны
     func forget(keeping identifiers: Set<String>) {
-        pipelines = pipelines.filter { identifiers.contains($0.key.identifier) }
+        entries = entries.filter { identifiers.contains($0.key) }
+    }
+}
+
+/// пропускаем только повторы штатного шейдера с дискретным временем.
+/// изменённая пользователем программа с тем же именем может меняться непрерывно
+struct FrameCadence {
+    private var rate: Float?
+    private var lastStep: Float?
+
+    init() {}
+
+    init(plugin: ShaderPlugin, bundled: URL? = Bundle.main.url(forResource: "Shaders", withExtension: nil)) {
+        guard let bundled, case let .overlay(source) = plugin.kind else { return }
+        let fps: Float
+        switch plugin.identifier {
+        case "FilmGrain": fps = 24
+        case "DustAndScratches": fps = 16
+        default: return
+        }
+        let url = bundled.appendingPathComponent(plugin.identifier).appendingPathComponent("shader.metal")
+        do {
+            if try String(contentsOf: url, encoding: .utf8) == source { rate = fps }
+        } catch {
+            Log.overlay.error("could not verify bundled animation: \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    mutating func shouldDraw(time: Double, force: Bool = false) -> Bool {
+        guard let rate else { return true }
+        let step = floor(Float(time) * rate)
+        defer { lastStep = step }
+        return force || lastStep != step
     }
 }
 

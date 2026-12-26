@@ -6,6 +6,7 @@ import ScreenCaptureKit
 
 enum CaptureError: LocalizedError {
     case accessDenied
+    case overlayMissing
     case noDisplay
     case displayGone(id: CGDirectDisplayID)
     case notRunning
@@ -17,6 +18,8 @@ enum CaptureError: LocalizedError {
             return String(localized: "no Screen Recording permission")
         case .notRunning:
             return String(localized: "the capture stream is not running")
+        case .overlayMissing:
+            return String(localized: "The overlay could not be excluded from capture. Try again.")
         case .noDisplay:
             return String(localized: "ScreenCaptureKit returned no displays")
         case let .displayGone(id):
@@ -77,18 +80,6 @@ struct CapturedFrame: @unchecked Sendable {
     }
 }
 
-/// то, чем был запущен захват: хранится, чтобы пережить смену разрешения и сон экрана
-struct CaptureRequest {
-    let plugin: ShaderPlugin
-    let parameters: [Float]
-    let displayID: CGDirectDisplayID
-    /// рамка меняется на ходу вместе с окном под эффектом, остальное задаётся при старте
-    var frame: CGRect
-    let showsCursor: Bool
-    let quality: CaptureQuality
-    let onStop: @MainActor @Sendable (Error) -> Void
-}
-
 /// то в дисплее, что задаётся при старте потока и не меняется на лету
 struct DisplayProfile: Equatable {
     let size: CGSize
@@ -101,37 +92,31 @@ struct DisplayProfile: Equatable {
 /// а вью изолировано главным актором
 final class FrameSink: @unchecked Sendable {
     private weak var view: OverlayView?
-    /// предыдущий кадр ещё не дорисован: следующий выбрасываем, а не ставим в очередь.
-    /// очередь главного потока не имеет предела и растёт вместе с задержкой, а каждый
-    /// кадр в ней держит поверхность из пула захвата, после чего ScreenCaptureKit
-    /// начинает ронять кадры сам
-    private let isBusy = OSAllocatedUnfairLock(initialState: false)
+    private let frames = OSAllocatedUnfairLock(initialState: LatestFrameQueue<CapturedFrame>())
 
     init(view: OverlayView) {
         self.view = view
     }
 
-    func deliver(_ frame: CapturedFrame) {
-        let accepted = isBusy.withLock { busy in
-            guard !busy else { return false }
-            busy = true
-            return true
-        }
-        guard accepted else { return }
+    @MainActor
+    func invalidate() {
+        view = nil
+    }
 
-        // assumeIsolated вместо Task: очередь главного потока сохраняет порядок кадров
+    func deliver(_ frame: CapturedFrame) {
+        let result = frames.withLock { $0.submit(frame) }
+        if result.replaced != nil { RenderMetrics.event("Capture dropped") }
+        if result.start { draw(frame) }
+    }
+
+    private func draw(_ frame: CapturedFrame) {
         DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                guard let view = self.view else {
-                    self.isBusy.withLock { $0 = false }
-                    return
-                }
-                view.render(source: frame.texture) {
-                    // кадр держится замыканием до сюда: пул захвата не должен
-                    // получить поверхность назад, пока GPU её читает
-                    _ = frame
-                    self.isBusy.withLock { $0 = false }
+            guard let self, let view = self.view else { return }
+            view.render(source: frame.texture) {
+                withExtendedLifetime(frame) {
+                    if let next = self.frames.withLock({ $0.finish() }) {
+                        self.draw(next)
+                    }
                 }
             }
         }
@@ -140,133 +125,104 @@ final class FrameSink: @unchecked Sendable {
 
 /// бэкенд уровня 3: захват экрана в текстуру Metal без копирования на CPU.
 ///
-/// потоковый контракт, он же причина `@unchecked Sendable`: изменяемое состояние
-/// (`stream`) читается и пишется только на главном акторе, чем и объясняются
-/// пометки на start и stop, а с очереди кадров используется единственное
-/// неизменяемое поле `textureCache`. поэтому гонки между stop и колбэком нет,
-/// но доказать это компилятору нечем
+/// поток и фильтр принадлежат главному актору. очередь кадров использует
+/// неизменяемые ссылки на кеш и синхронизированный приёмник
 final class CaptureController: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let textureCache: CVMetalTextureCache
-    /// зовётся с очереди захвата
-    private let onFrame: @Sendable (CapturedFrame) -> Void
-    /// зовётся на главном акторе
-    private let onStop: @MainActor @Sendable (Error) -> Void
-
-    private var stream: SCStream?
+    private let sink: FrameSink
+    private let displayID: CGDirectDisplayID
+    private let overlayWindowID: CGWindowID
+    private let onStop: CaptureSession.Failure
+    @MainActor private var stream: SCStream?
+    @MainActor private var running = false
+    @MainActor private var filter: SCContentFilter?
     private let sampleQueue = DispatchQueue(label: "dev.boundlessend.SubvenioScreen.capture")
 
+    @MainActor
     init(
         device: MTLDevice,
-        onFrame: @escaping @Sendable (CapturedFrame) -> Void,
-        onStop: @escaping @MainActor @Sendable (Error) -> Void
+        view: OverlayView,
+        displayID: CGDirectDisplayID,
+        overlayWindowID: CGWindowID,
+        onStop: @escaping CaptureSession.Failure
     ) throws {
+        self.sink = FrameSink(view: view)
+        self.displayID = displayID
+        self.overlayWindowID = overlayWindowID
         var cache: CVMetalTextureCache?
         let status = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
         guard status == kCVReturnSuccess, let cache else {
             throw CaptureError.textureCacheFailed(code: status)
         }
         self.textureCache = cache
-        self.onFrame = onFrame
         self.onStop = onStop
     }
 
-    /// частоту передаёт вызывающий: NSScreen читается только с главного потока,
-    /// а поднимать поток захвата отсюда всё равно нельзя.
-    /// изоляция здесь не украшение: без неё присваивание stream уезжало бы на пул
-    /// конкурентности, пока stop читает его с главного
     @MainActor
-    func start(
-        displayID: CGDirectDisplayID,
-        overlayWindowID: CGWindowID,
-        framesPerSecond: Int,
-        showsCursor: Bool,
-        quality: CaptureQuality
-    ) async throws {
-        let (filter, configuration) = try await makeStream(
-            displayID: displayID,
-            overlayWindowID: overlayWindowID,
-            framesPerSecond: framesPerSecond,
-            showsCursor: showsCursor,
-            quality: quality
-        )
-
-        let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+    func start(_ options: StreamOptions) async throws {
+        let filter = try await makeFilter()
+        try Task.checkCancellation()
+        let config = configuration(for: filter, options: options)
+        let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
-        try await stream.startCapture()
+        self.filter = filter
         self.stream = stream
-
-        Log.capture.info(
-            "captured stream started: \(configuration.width)x\(configuration.height) at \(framesPerSecond) fps"
-        )
-    }
-
-    /// разрешение дисплея, частота или качество сменились на ходу. поток при этом
-    /// не роняется: перезапуск стоит нового согласования с WindowServer и даёт
-    /// видимый провал в несколько кадров
-    @MainActor
-    func update(
-        displayID: CGDirectDisplayID,
-        overlayWindowID: CGWindowID,
-        framesPerSecond: Int,
-        showsCursor: Bool,
-        quality: CaptureQuality
-    ) async throws {
-        guard let stream else { throw CaptureError.notRunning }
-        let (filter, configuration) = try await makeStream(
-            displayID: displayID,
-            overlayWindowID: overlayWindowID,
-            framesPerSecond: framesPerSecond,
-            showsCursor: showsCursor,
-            quality: quality
-        )
-        try await stream.updateContentFilter(filter)
-        try await stream.updateConfiguration(configuration)
-
-        Log.capture.info(
-            "capture stream updated: \(configuration.width)x\(configuration.height) at \(framesPerSecond) fps"
-        )
+        do {
+            try await stream.startCapture()
+        } catch {
+            self.stream = nil
+            throw error
+        }
+        // если отменили во время startCapture, остановить поток после подтверждения старта
+        guard !Task.isCancelled, self.stream === stream else {
+            try await stream.stopCapture()
+            return
+        }
+        running = true
+        RenderMetrics.event("Stream started")
+        Log.capture.info("capture started: \(config.width)x\(config.height) at \(options.framesPerSecond) fps")
     }
 
     @MainActor
-    private func makeStream(
-        displayID: CGDirectDisplayID,
-        overlayWindowID: CGWindowID,
-        framesPerSecond: Int,
-        showsCursor: Bool,
-        quality: CaptureQuality
-    ) async throws -> (SCContentFilter, SCStreamConfiguration) {
-        guard hasScreenRecordingAccess() else {
-            throw CaptureError.accessDenied
+    func update(_ options: StreamOptions, refreshFilter: Bool) async throws {
+        guard let stream, let current = filter else { throw CaptureError.notRunning }
+        var filter = current
+        if refreshFilter {
+            filter = try await makeFilter()
+            try Task.checkCancellation()
+            try await stream.updateContentFilter(filter)
+            try Task.checkCancellation()
+            self.filter = filter
         }
+        try await stream.updateConfiguration(configuration(for: filter, options: options))
+        RenderMetrics.event("Stream updated")
+    }
 
-        let content = try await SCShareableContent.excludingDesktopWindows(
-            false,
-            onScreenWindowsOnly: true
-        )
-        guard !content.displays.isEmpty else {
-            throw CaptureError.noDisplay
+    @MainActor
+    private func makeFilter() async throws -> SCContentFilter {
+        guard hasScreenRecordingAccess() else { throw CaptureError.accessDenied }
+        for attempt in 0..<4 {
+            try Task.checkCancellation()
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard !content.displays.isEmpty else { throw CaptureError.noDisplay }
+            guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+                throw CaptureError.displayGone(id: displayID)
+            }
+            // исключаем только оверлей, настройки должны оставаться видимыми
+            if let overlay = content.windows.first(where: { $0.windowID == overlayWindowID }) {
+                return SCContentFilter(display: display, excludingWindows: [overlay])
+            }
+            if attempt < 3 {
+                Log.capture.warning("overlay not visible to ScreenCaptureKit yet, retrying")
+                try await Task.sleep(for: .milliseconds(30 * (attempt + 1)))
+            }
         }
-        // без отката на первый попавшийся дисплей: эффект должен лежать там, где просили
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-            throw CaptureError.displayGone(id: displayID)
-        }
+        throw CaptureError.overlayMissing
+    }
 
-        // из кадра выпадает ровно оверлей, а не все окна приложения: по pid отсюда
-        // выпадало и окно настроек, и человек видел на его месте отфильтрованный
-        // рабочий стол. sharingType = .none страховкой больше не служит,
-        // с macOS 15.4 ScreenCaptureKit его не смотрит
-        let overlay = content.windows.filter { $0.windowID == overlayWindowID }
-        let filter = SCContentFilter(display: display, excludingWindows: overlay)
-
-        var framesPerSecond = quality.frameRateCap > 0
-            ? min(quality.frameRateCap, framesPerSecond)
-            : framesPerSecond
-        // режим энергосбережения означает, что человек считает проценты батареи,
-        // а не кадры ретро-эффекта
-        if ProcessInfo.processInfo.isLowPowerModeEnabled {
-            framesPerSecond = min(framesPerSecond, 30)
-        }
-
+    @MainActor
+    private func configuration(for filter: SCContentFilter, options: StreamOptions) -> SCStreamConfiguration {
+        let quality = options.quality
         let configuration = SCStreamConfiguration()
         // размер берётся у самого фильтра, а не считается из NSScreen: contentRect
         // и pointPixelScale описывают то, что этот фильтр реально отдаст,
@@ -280,19 +236,22 @@ final class CaptureController: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         configuration.colorSpaceName = CGColorSpace.sRGB
         // по умолчанию курсор рисует система поверх эффекта: попав внутрь кадра, он отстаёт
         // на всю задержку пайплайна и читается как лаг мыши
-        configuration.showsCursor = showsCursor
-        // пять, а не минимальные три: кадр уезжает на главный поток, и любая заминка
-        // там при трёх поверхностях сразу превращается в дропы
-        configuration.queueDepth = 5
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(framesPerSecond))
+        configuration.showsCursor = options.showsCursor
+        configuration.queueDepth = options.queueDepth
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(options.framesPerSecond))
 
-        return (filter, configuration)
+        return configuration
     }
 
     @MainActor
     func stop() {
+        sink.invalidate()
+        filter = nil
         guard let stream else { return }
         self.stream = nil
+        guard running else { return }
+        running = false
+        RenderMetrics.event("Stream stopping")
         Log.capture.info("capture stream stopping")
         stream.stopCapture { error in
             if let error {
@@ -331,7 +290,7 @@ final class CaptureController: NSObject, SCStreamOutput, SCStreamDelegate, @unch
             return
         }
 
-        onFrame(CapturedFrame(texture: texture, cvTexture: cvTexture, pixelBuffer: pixelBuffer))
+        sink.deliver(CapturedFrame(texture: texture, cvTexture: cvTexture, pixelBuffer: pixelBuffer))
     }
 
     /// кадры со статусом idle или blank приходят без свежей картинки, рисовать их нельзя
@@ -353,9 +312,13 @@ final class CaptureController: NSObject, SCStreamOutput, SCStreamDelegate, @unch
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
-                self?.stream = nil
-                self?.onStop(error)
+                guard let self, self.stream === stream else { return }
+                self.stream = nil
+                self.running = false
+                self.onStop(error)
             }
         }
     }
 }
+
+extension CaptureController: CaptureDriver {}

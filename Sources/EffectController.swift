@@ -118,9 +118,7 @@ final class EffectController: ObservableObject {
             guard captureQuality != oldValue else { return }
             UserDefaults.standard.set(captureQuality.scale, forKey: Self.captureScaleKey)
             UserDefaults.standard.set(captureQuality.frameRateCap, forKey: Self.captureFrameRateKey)
-            if isActive, selectedPlugin?.manifest.level == .capture {
-                enable()
-            }
+            overlay.configureCapture(quality: captureQuality)
         }
     }
 
@@ -132,6 +130,7 @@ final class EffectController: ObservableObject {
     /// номер поколения включения: пока асинхронный старт уровня 3 идёт, эффект могли
     /// выключить. состояние «включено» с чужим номером означало бы работу без окна
     private var enableGeneration = 0
+    private var activation: Task<Void, Never>?
     /// неудача установки встроенных пресетов: она случается один раз за запуск,
     /// а список ошибок пересобирается на каждое чтение папки
     private var installError: PluginError?
@@ -216,9 +215,10 @@ final class EffectController: ObservableObject {
         // человек шейдер, который прямо сейчас лежит на экране
         let previous = selectedPlugin
         let loaded = loadPlugins(from: shadersDirectory())
-        plugins = loaded.plugins
         loadErrors = [installError].compactMap { $0 } + loaded.errors
 
+        guard loaded.isComplete else { return }
+        plugins = loaded.plugins
         let live = Set(plugins.map(\.identifier))
         overlay.forgetPipelines(keeping: live)
         // настройки чистятся только по целиком прочитанной папке: пустой список или
@@ -228,13 +228,16 @@ final class EffectController: ObservableObject {
             settings.forget(outside: live)
         }
 
-        // шейдер переписали на диске: пайплайн собран при включении и сам новую
-        // редакцию не подхватит, а превью в настройках уже показывает её
-        if isEnabled, let previous, let current = selectedPlugin, current != previous {
-            Log.plugins.info(
-                "preset changed on disk, restarting: \(current.identifier, privacy: .public)"
-            )
-            enable()
+        if isActive, let previous {
+            guard live.contains(previous.identifier) else {
+                disable()
+                selectedIdentifier = previous.identifier
+                reportMissingPlugin()
+                return
+            }
+            if selectedPlugin != previous { enable() }
+        } else if status?.recovery == .openShadersFolder, selectedPlugin != nil {
+            clearStatus()
         }
     }
 
@@ -244,6 +247,7 @@ final class EffectController: ObservableObject {
     /// и ответ на нажатие человек ждёт там же
     func restoreBundled() throws {
         try restoreBundledPlugins(into: shadersDirectory())
+        installError = nil
         reload()
     }
 
@@ -259,7 +263,7 @@ final class EffectController: ObservableObject {
 
     func setParameter(_ value: Float, at index: Int, for plugin: ShaderPlugin) {
         guard let values = settings.setParameter(value, at: index, for: plugin) else { return }
-        if isEnabled, plugin.identifier == selectedPlugin?.identifier {
+        if isActive, plugin == selectedPlugin {
             overlay.updateParameters(values)
         }
         objectWillChange.send()
@@ -267,7 +271,7 @@ final class EffectController: ObservableObject {
 
     func resetParameters(for plugin: ShaderPlugin) {
         settings.resetParameters(for: plugin)
-        if isEnabled, plugin.identifier == selectedPlugin?.identifier {
+        if isActive, plugin == selectedPlugin {
             overlay.updateParameters(plugin.defaultParameters)
         }
         objectWillChange.send()
@@ -285,8 +289,8 @@ final class EffectController: ObservableObject {
     func setShowsCursor(_ value: Bool, for plugin: ShaderPlugin) {
         settings.setShowsCursor(value, for: plugin)
         objectWillChange.send()
-        if isEnabled, plugin.identifier == selectedPlugin?.identifier {
-            enable()
+        if isActive, plugin == selectedPlugin {
+            overlay.configureCapture(showsCursor: value)
         }
     }
 
@@ -339,15 +343,13 @@ final class EffectController: ObservableObject {
     func enable() {
         waitingForDisplay = false
         guard let plugin = selectedPlugin else {
+            disable()
             reportMissingPlugin()
             return
         }
 
-        enableGeneration += 1
-        // старт, который сейчас идёт, поднимает уже не тот эффект, о котором просят:
-        // свой флаг он больше не сбросит, потому что уедет по чужому поколению
-        isStarting = false
-        tracker = nil
+        cancelActivation()
+        RenderMetrics.event("Effect requested")
         guard let target = target(for: plugin) else {
             disable()
             return
@@ -360,7 +362,6 @@ final class EffectController: ObservableObject {
             fullScreen.stop()
         } else if fullScreen.yieldsToVideo(on: target.screen) {
             Log.effects.info("full screen video on the display, the effect waits for it to end")
-            overlay.hide()
             gamma.deactivate()
             setEnabled(true)
             return
@@ -369,22 +370,11 @@ final class EffectController: ObservableObject {
         do {
             switch plugin.kind {
             case let .gamma(settings):
-                overlay.hide()
                 try gamma.activate(settings, displayID: target.displayID)
                 setEnabled(true)
-            case .overlay:
+            case .overlay, .capture:
                 gamma.deactivate()
-                try overlay.show(
-                    plugin: plugin,
-                    parameters: parameters(for: plugin),
-                    displayID: target.displayID,
-                    frame: target.frame
-                )
-                startTrackingIfNeeded()
-                setEnabled(true)
-            case .capture:
-                gamma.deactivate()
-                startCapture(plugin: plugin, frame: target.frame, displayID: target.displayID)
+                startOverlay(plugin, target: target)
             }
         } catch {
             disable()
@@ -395,12 +385,18 @@ final class EffectController: ObservableObject {
         }
     }
 
-    func disable() {
+    private func cancelActivation() {
         enableGeneration += 1
+        activation?.cancel()
+        activation = nil
         isStarting = false
-        fullScreen.stop()
         tracker = nil
         overlay.hide()
+    }
+
+    func disable() {
+        cancelActivation()
+        fullScreen.stop()
         gamma.deactivate()
         setEnabled(false)
     }
@@ -428,24 +424,15 @@ final class EffectController: ObservableObject {
             )
             return nil
         }
-        guard let frame = windowFrame(id) else {
+        // выбираем дисплей по положению отслеживаемого окна
+        guard let frame = windowFrame(id), let target = screen(containing: frame) else {
             report(
                 title: String(localized: "Window unavailable"),
                 message: String(localized: "The selected window is closed or minimised.")
             )
             return nil
         }
-        // дисплей задаёт само окно, а не Picker в настройках: окно живёт там, где
-        // человек его оставил, и доли кадра обязаны считаться от того же экрана,
-        // с которого идёт захват
-        guard let target = screen(containing: frame) else {
-            report(
-                title: String(localized: "Window unavailable"),
-                message: String(localized: "The selected window is closed or minimised.")
-            )
-            return nil
-        }
-        return EffectTarget(frame: frame, screen: target)
+        return EffectTarget(frame: frame.intersection(target.frame), screen: target)
     }
 
     private func startTrackingIfNeeded() {
@@ -463,12 +450,13 @@ final class EffectController: ObservableObject {
             }
             // окно уехало на другой монитор: одним переносом рамки тут не обойтись,
             // потому что доли кадра и поток захвата привязаны к прежнему экрану
-            guard screen(containing: frame)?.displayID == self.activeDisplayID else {
+            guard let target = screen(containing: frame), target.displayID == self.activeDisplayID else {
                 self.enable()
                 return
             }
-            self.overlay.updateFrame(frame)
+            self.overlay.updateFrame(frame.intersection(target.frame))
         }
+        tracker?.resume()
     }
 
     /// вызывается при выходе: иначе после закрытия экран остался бы перекрашенным
@@ -512,7 +500,7 @@ final class EffectController: ObservableObject {
     }
 
     private func setStatus(title: String, message: String, recovery: EffectRecovery?) {
-        Log.effects.error("\(title, privacy: .public): \(message, privacy: .public)")
+        Log.effects.error("\(title, privacy: .private): \(message, privacy: .private)")
         status = EffectStatus(title: title, message: message, recovery: recovery)
     }
 
@@ -521,7 +509,7 @@ final class EffectController: ObservableObject {
 
         // пропал экран, на котором эффект лежит сейчас: в оконном режиме это не тот,
         // что выбран в настройках, а тот, на котором стоит отслеживаемое окно
-        if isEnabled, screen(for: activeDisplayID) == nil {
+        if isActive, screen(for: activeDisplayID) == nil {
             disable()
             // выключили не по просьбе человека, а потому что рисовать стало некуда
             waitingForDisplay = true
@@ -539,49 +527,75 @@ final class EffectController: ObservableObject {
         enable()
     }
 
-    private func startCapture(plugin: ShaderPlugin, frame: CGRect, displayID: CGDirectDisplayID) {
-        guard ensureScreenRecordingAccess(for: plugin.manifest.name) else {
-            disable()
-            return
-        }
-        isStarting = true
+    private func startOverlay(_ plugin: ShaderPlugin, target: EffectTarget) {
         let generation = enableGeneration
-        Task { @MainActor in
-            // флаг сбрасывает тот старт, который его поставил: пришедший следом
-            // enable или disable уже погасил его сам и мог поднять свой
-            defer { if generation == enableGeneration { isStarting = false } }
-            do {
-                try await overlay.showCapture(
-                    plugin: plugin,
-                    parameters: parameters(for: plugin),
-                    displayID: displayID,
-                    frame: frame,
-                    showsCursor: showsCursor(for: plugin),
-                    quality: captureQuality
-                ) { [weak self] error in
-                    guard let self else { return }
-                    self.disable()
-                    // поток мог упасть потому, что монитор под ним отключили: это не
-                    // выбор человека, и вернувшийся монитор должен вернуть эффект сам
-                    self.waitingForDisplay = screen(for: displayID) == nil
-                    self.report(
-                        title: String(localized: "Screen capture stopped"),
-                        message: error.localizedDescription
-                    )
-                }
-                // эффект выключили или переключили, пока поток поднимался: оверлей уже снят,
-                // и объявлять его включённым было бы враньём
-                guard generation == enableGeneration else { return }
-                startTrackingIfNeeded()
-                setEnabled(true)
-            } catch {
-                guard generation == enableGeneration else { return }
+        isStarting = true
+        if plugin.manifest.level == .capture {
+            let granted = ensureScreenRecordingAccess(for: plugin.manifest.name)
+            guard generation == enableGeneration else { return }
+            guard granted else {
                 disable()
-                report(
-                    title: String(localized: "Screen capture failed to start"),
-                    message: error.localizedDescription
-                )
+                return
             }
         }
+        activation = Task { [weak self] in
+            guard let self, generation == self.enableGeneration else { return }
+            do {
+                let pipeline = try await self.overlay.pipeline(for: plugin)
+                guard generation == self.enableGeneration else { return }
+                guard let current = self.target(for: plugin) else {
+                    self.disable()
+                    return
+                }
+                guard current.displayID == target.displayID else {
+                    self.enable()
+                    return
+                }
+                try self.overlay.show(
+                    plugin: plugin, pipeline: pipeline, parameters: self.parameters(for: plugin),
+                    displayID: current.displayID, frame: current.frame, windowMode: self.windowModeEnabled
+                )
+                if plugin.manifest.level == .capture {
+                    try self.connectCapture(plugin, generation: generation)
+                } else {
+                    self.didStart()
+                }
+            } catch {
+                guard generation == self.enableGeneration else { return }
+                self.didFail(error, starting: true)
+            }
+        }
+    }
+
+    private func connectCapture(_ plugin: ShaderPlugin, generation: Int) throws {
+        try overlay.startCapture(
+            showsCursor: showsCursor(for: plugin), quality: captureQuality,
+            onReady: { [weak self] in
+                guard let self, generation == self.enableGeneration, self.isStarting else { return }
+                self.didStart()
+            }, onStop: { [weak self] error in
+                guard let self, generation == self.enableGeneration else { return }
+                self.didFail(error, starting: self.isStarting)
+            }
+        )
+    }
+
+    private func didStart() {
+        isStarting = false
+        setEnabled(true)
+        startTrackingIfNeeded()
+    }
+
+    private func didFail(_ error: Error, starting: Bool) {
+        let capturing = selectedPlugin?.manifest.level == .capture
+        disable()
+        waitingForDisplay = screen(for: activeDisplayID) == nil
+        let title = starting
+            ? String(localized: "Screen capture failed to start")
+            : String(localized: "Screen capture stopped")
+        report(
+            title: capturing ? title : String(localized: "Effect failed to start"),
+            message: error.localizedDescription
+        )
     }
 }

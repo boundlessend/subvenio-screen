@@ -148,13 +148,13 @@ func fetchLatestRelease(etag: String?) async throws -> ReleaseCheck {
     } catch {
         // текст для человека остаётся общим, а разбираться в чужом JSON придётся
         // по логу: без него не видно ни поля, ни типа, на которых всё встало
-        Log.updates.error("release payload did not decode: \(error.localizedDescription, privacy: .public)")
+        Log.updates.error("release payload did not decode: \(error.localizedDescription, privacy: .private)")
         throw UpdateError.malformedPayload
     }
     // схема ссылки проверяется отдельно: адрес приходит с чужой стороны,
     // а открывает его NSWorkspace, которому всё равно, что за схема
     guard let url = URL(string: payload.htmlURL), url.scheme == "https" else {
-        Log.updates.error("release url is not https: \(payload.htmlURL, privacy: .public)")
+        Log.updates.error("release url is not https: \(payload.htmlURL, privacy: .private)")
         throw UpdateError.malformedPayload
     }
     // тег в интерфейсе показывать незачем: "v1.2.0" читается как опечатка рядом с "1.1.0"
@@ -225,7 +225,7 @@ final class UpdateController: ObservableObject {
         do {
             try await check()
         } catch {
-            Log.updates.error("scheduled check failed: \(error.localizedDescription, privacy: .public)")
+            Log.updates.error("scheduled check failed: \(error.localizedDescription, privacy: .private)")
         }
     }
 

@@ -49,15 +49,20 @@ func windowFrame(_ id: CGWindowID) -> CGRect? {
 
 /// следит за рамкой окна опросом и дёргает колбэк только когда она изменилась
 final class WindowTracker {
-    private let windowID: CGWindowID
+    private let readFrame: () -> CGRect?
     private let onChange: (CGRect?) -> Void
     private var timer: Timer?
     private var lastFrame: CGRect?
+    private var didPoll = false
 
     // оверлей остаётся поверх области, даже если целевое окно перекрыли другим.
     // разбор z-order добавится, если это начнёт мешать
-    init(windowID: CGWindowID, onChange: @escaping (CGRect?) -> Void) {
-        self.windowID = windowID
+    init(
+        windowID: CGWindowID,
+        lookup: @escaping (CGWindowID) -> CGRect? = windowFrame,
+        onChange: @escaping (CGRect?) -> Void
+    ) {
+        self.readFrame = { lookup(windowID) }
         self.onChange = onChange
 
         // оверлей на время сна экрана снимают, а трекер про сон не знал и продолжал
@@ -75,7 +80,6 @@ final class WindowTracker {
             name: NSWorkspace.screensDidWakeNotification,
             object: nil
         )
-        resume()
     }
 
     deinit {
@@ -87,7 +91,7 @@ final class WindowTracker {
         timer = nil
     }
 
-    @objc private func resume() {
+    @objc func resume() {
         guard timer == nil else { return }
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             self?.poll()
@@ -102,8 +106,9 @@ final class WindowTracker {
     }
 
     private func poll() {
-        let frame = windowFrame(windowID)
-        guard frame != lastFrame else { return }
+        let frame = readFrame()
+        guard !didPoll || frame != lastFrame else { return }
+        didPoll = true
         lastFrame = frame
         onChange(frame)
     }

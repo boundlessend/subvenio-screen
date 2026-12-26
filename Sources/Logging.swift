@@ -12,3 +12,12 @@ enum Log {
     static let overlay = Logger(subsystem: subsystem, category: "overlay")
     static let updates = Logger(subsystem: subsystem, category: "updates")
 }
+
+/// временные метки для Instruments, без имён пресетов и координат окон
+enum RenderMetrics {
+    static let log = OSLog(subsystem: "dev.boundlessend.SubvenioScreen", category: .pointsOfInterest)
+
+    static func event(_ name: StaticString) {
+        os_signpost(.event, log: log, name: name)
+    }
+}

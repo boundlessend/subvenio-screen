@@ -12,7 +12,11 @@ final class OverlayView: NSView {
     private let renderer: OverlayRenderer
 
     var pipeline: MTLRenderPipelineState?
-    var parameters: [Float] = []
+    var parameters: [Float] = [] {
+        didSet { needsFrame = true }
+    }
+    var cadence = FrameCadence()
+    private var needsFrame = true
     /// анимация разрешена: время отсчитывается прямо при отрисовке. хранить момент
     /// времени в поле нельзя - кадры уровня 3 приходят со своей очереди и своего
     /// такта не имеют, и такой шейдер рисовался бы вечно на нуле
@@ -62,13 +66,13 @@ final class OverlayView: NSView {
     }
 
     /// перерисовка без кадра захвата: геометрия, значения ползунков, тик анимации
-    func render() {
-        render(source: nil, completion: {})
+    func render(tick: Bool = false) {
+        render(source: nil, tick: tick, completion: {})
     }
 
     /// completion зовётся всегда, в том числе когда рисовать нечем: на нём висит
     /// и время жизни кадра захвата, и флаг занятости, который иначе залипнет
-    func render(source: MTLTexture?, completion: @escaping @Sendable () -> Void) {
+    func render(source: MTLTexture?, tick: Bool = false, completion: @escaping @Sendable () -> Void) {
         guard let layer = layer as? CAMetalLayer,
               let pipeline,
               let scale = window?.backingScaleFactor,
@@ -80,6 +84,11 @@ final class OverlayView: NSView {
         let time = isAnimated
             ? (CACurrentMediaTime() - startTime).truncatingRemainder(dividingBy: Self.timeWrap)
             : 0
+        guard cadence.shouldDraw(time: time, force: !tick || needsFrame) else {
+            completion()
+            return
+        }
+        needsFrame = false
         renderer.draw(
             in: layer,
             pipeline: pipeline,
@@ -140,12 +149,7 @@ final class OverlayController {
     /// эффект накрывает весь дисплей, а не рамку чужого окна: только такой оверлей
     /// подстраивается сам, когда у дисплея меняется разрешение или масштаб
     private var coversWholeDisplay = false
-    private var capture: CaptureController?
-    private var captureRequest: CaptureRequest?
-    private var captureProfile: DisplayProfile?
-    /// номер поколения захвата: старт уровня 3 асинхронный, и пока он идёт, эффект могли
-    /// выключить или перезапустить. поток, приехавший с чужим номером, уже никому не нужен
-    private var captureGeneration = 0
+    private var capture: CaptureSession?
     /// экран спит или система уходит в сон: рисовать некуда, а батарею жалко
     private var isPaused = false
 
@@ -179,28 +183,42 @@ final class OverlayController {
         )
     }
 
+    func pipeline(for plugin: ShaderPlugin) async throws -> MTLRenderPipelineState {
+        try await pipelines.pipeline(for: plugin, device: renderer().device)
+    }
+
     func show(
         plugin: ShaderPlugin,
+        pipeline: MTLRenderPipelineState,
         parameters: [Float],
         displayID: CGDirectDisplayID,
-        frame: CGRect
+        frame: CGRect,
+        windowMode: Bool
     ) throws {
-        stopCapture()
-        let view = try prepareWindow(
-            for: plugin,
-            parameters: parameters,
-            displayID: displayID,
-            frame: frame
-        )
-        view.render()
+        let renderer = try renderer()
+        guard let target = screen(for: displayID) else { throw RenderError.noDisplay }
+        currentPlugin = plugin
+        currentDisplayID = displayID
+        coversWholeDisplay = !windowMode
+        let window = OverlayWindow(screen: target, renderer: renderer)
+        window.setFrame(frame, display: true)
+        let view = window.view
+        view.pipeline = pipeline
+        view.parameters = parameters
+        view.cadence = FrameCadence(plugin: plugin)
+        view.sourceRect = sourceRect(for: frame, in: target.frame)
+        view.expectsSource = plugin.manifest.level == .capture
+        view.startTime = CACurrentMediaTime()
+        window.orderFrontRegardless()
+        self.window = window
         setAnimating(plugin.isAnimated)
+        view.render()
     }
 
     /// окно под эффектом переехало или изменило размер
     func updateFrame(_ frame: CGRect) {
         guard let window, let target = screen(for: currentDisplayID) else { return }
         let view = window.view
-        coversWholeDisplay = frame == target.frame
         window.setFrame(frame, display: true)
         view.sourceRect = sourceRect(for: frame, in: target.frame)
         if !isTicking, capture == nil {
@@ -218,33 +236,43 @@ final class OverlayController {
         }
     }
 
-    /// уровень 3: окно поднимается до старта потока, чтобы попасть в список исключений
-    /// SCContentFilter. кадры приходят с очереди захвата и рисуются на главной
-    func showCapture(
-        plugin: ShaderPlugin,
-        parameters: [Float],
-        displayID: CGDirectDisplayID,
-        frame: CGRect,
+    func startCapture(
         showsCursor: Bool,
         quality: CaptureQuality,
-        onStop: @escaping @MainActor @Sendable (Error) -> Void
-    ) async throws {
-        let request = CaptureRequest(
-            plugin: plugin,
-            parameters: parameters,
-            displayID: displayID,
-            frame: frame,
-            showsCursor: showsCursor,
-            quality: quality,
-            onStop: onStop
+        onReady: @escaping () -> Void,
+        onStop: @escaping CaptureSession.Failure
+    ) throws {
+        let id = currentDisplayID
+        guard let window, let profile = displayProfile(id) else { throw RenderError.noDisplay }
+        let device = try renderer().device
+        let windowID = CGWindowID(window.windowNumber)
+        let view = window.view
+        let options = StreamOptions(
+            profile: profile, showsCursor: showsCursor, quality: quality,
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled
         )
-        try await raiseCapture(request)
+        let session = CaptureSession(options: options, makeDriver: { failure in
+            try CaptureController(
+                device: device, view: view, displayID: id, overlayWindowID: windowID, onStop: failure
+            )
+        }, onReady: onReady, onStop: onStop)
+        capture = session
+        if !isPaused { session.resume() }
+    }
+
+    func configureCapture(quality: CaptureQuality? = nil, showsCursor: Bool? = nil) {
+        guard let capture, let profile = displayProfile(currentDisplayID) else { return }
+        capture.configure(StreamOptions(
+            profile: profile, showsCursor: showsCursor ?? capture.options.showsCursor,
+            quality: quality ?? capture.options.quality,
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled
+        ))
     }
 
     func hide() {
-        setAnimating(false)
-        stopCapture()
-        captureRequest = nil
+        stopTicking()
+        capture?.pause()
+        capture = nil
         window?.orderOut(nil)
         window = nil
         currentPlugin = nil
@@ -253,49 +281,6 @@ final class OverlayController {
     /// пресеты пропали с диска: их скомпилированные пайплайны больше не нужны
     func forgetPipelines(keeping identifiers: Set<String>) {
         pipelines.forget(keeping: identifiers)
-    }
-
-    /// поднимает окно под эффект и заводит поток захвата с нуля. один путь на
-    /// первый запуск и на перезапуск: раньше их было два, и правка одного разъезжалась
-    /// со вторым
-    private func raiseCapture(_ request: CaptureRequest) async throws {
-        stopCapture()
-        let view = try prepareWindow(
-            for: request.plugin,
-            parameters: request.parameters,
-            displayID: request.displayID,
-            frame: request.frame
-        )
-        guard let profile = displayProfile(request.displayID),
-              let overlayWindowID = window.map({ CGWindowID($0.windowNumber) }) else {
-            throw RenderError.noDisplay
-        }
-        let sink = FrameSink(view: view)
-        let controller = try CaptureController(
-            device: try renderer().device,
-            onFrame: { sink.deliver($0) },
-            onStop: request.onStop
-        )
-
-        let generation = captureGeneration
-        try await controller.start(
-            displayID: request.displayID,
-            overlayWindowID: overlayWindowID,
-            framesPerSecond: profile.framesPerSecond,
-            showsCursor: request.showsCursor,
-            quality: request.quality
-        )
-        // эффект выключили или переключили, пока поток поднимался: он уже никому не нужен
-        guard generation == captureGeneration else {
-            Log.capture.info("capture start dropped: the effect changed while it was starting")
-            controller.stop()
-            return
-        }
-        capture = controller
-        captureRequest = request
-        captureProfile = profile
-        // такта здесь не будет, но время шейдера должно идти: кадры захвата несут его сами
-        setAnimating(request.plugin.isAnimated)
     }
 
     private func displayProfile(_ displayID: CGDirectDisplayID) -> DisplayProfile? {
@@ -311,48 +296,6 @@ final class OverlayController {
         )
     }
 
-    private func stopCapture() {
-        // старт, который сейчас идёт, доедет уже с прежним номером и остановит себя сам
-        captureGeneration += 1
-        capture?.stop()
-        capture = nil
-    }
-
-    /// новая геометрия, другая частота или возврат из сна. живой поток настраивается
-    /// на месте: перезапуск стоит согласования с WindowServer и даёт видимый провал
-    /// в несколько кадров, а с macOS 15 ещё и рискует лишним запросом разрешения
-    private func restartCapture() {
-        guard var request = captureRequest, !isPaused else { return }
-        request.frame = window?.frame ?? request.frame
-        let generation = captureGeneration
-        Task {
-            do {
-                if let capture, let profile = displayProfile(request.displayID),
-                   let overlayWindowID = window.map({ CGWindowID($0.windowNumber) }) {
-                    try await capture.update(
-                        displayID: request.displayID,
-                        overlayWindowID: overlayWindowID,
-                        framesPerSecond: profile.framesPerSecond,
-                        showsCursor: request.showsCursor,
-                        quality: request.quality
-                    )
-                    guard generation == captureGeneration else { return }
-                    captureRequest = request
-                    captureProfile = profile
-                    setAnimating(request.plugin.isAnimated)
-                } else {
-                    try await raiseCapture(request)
-                }
-            } catch {
-                Log.capture.error("could not restart capture: \(error.localizedDescription)")
-                // эффект за это время могли выключить или переключить: гасить чужой
-                // и объявлять о чужой беде нечего
-                guard generation == captureGeneration else { return }
-                request.onStop(error)
-            }
-        }
-    }
-
     private func renderer() throws -> OverlayRenderer {
         if let cachedRenderer {
             return cachedRenderer
@@ -360,39 +303,6 @@ final class OverlayController {
         let renderer = try OverlayRenderer()
         cachedRenderer = renderer
         return renderer
-    }
-
-    private func prepareWindow(
-        for plugin: ShaderPlugin,
-        parameters: [Float],
-        displayID: CGDirectDisplayID,
-        frame: CGRect
-    ) throws -> OverlayView {
-        let renderer = try renderer()
-        let pipeline = try pipelines.pipeline(for: plugin, device: renderer.device)
-        currentPlugin = plugin
-        currentDisplayID = displayID
-
-        guard let target = screen(for: displayID) else {
-            throw RenderError.noDisplay
-        }
-        let window = self.window ?? OverlayWindow(screen: target, renderer: renderer)
-        coversWholeDisplay = frame == target.frame
-        window.setFrame(frame, display: true)
-
-        let view = window.view
-        view.pipeline = pipeline
-        view.parameters = parameters
-        view.sourceRect = sourceRect(for: frame, in: target.frame)
-        view.expectsSource = plugin.manifest.level == .capture
-        view.startTime = CACurrentMediaTime()
-
-        window.orderFrontRegardless()
-        self.window = window
-        Log.overlay.info(
-            "overlay shown: \(plugin.identifier, privacy: .public) at \(String(describing: frame), privacy: .public), screen \(String(describing: target.frame), privacy: .public)"
-        )
-        return view
     }
 
     // MARK: - тики анимации
@@ -413,7 +323,7 @@ final class OverlayController {
 
         // уровень 3 перерисовывается на каждом кадре захвата и второго такта не просит:
         // тик всё равно рисовать нечем, source у него пустой
-        guard view.isAnimated, capture == nil else { return }
+        guard view.isAnimated, !view.expectsSource else { return }
 
         // режим энергосбережения означает, что человек считает проценты батареи,
         // а не кадры ретро-эффекта
@@ -431,7 +341,7 @@ final class OverlayController {
     }
 
     @objc private func tick() {
-        window?.view.render()
+        window?.view.render(tick: true)
     }
 
     // MARK: - реакции на систему
@@ -439,7 +349,7 @@ final class OverlayController {
     @objc private func screenParametersDidChange() {
         guard let window, let target = screen(for: currentDisplayID) else { return }
         Log.overlay.info(
-            "screen parameters changed: window \(String(describing: window.frame), privacy: .public), screen \(String(describing: target.frame), privacy: .public)"
+            "screen parameters changed: window \(String(describing: window.frame), privacy: .private), screen \(String(describing: target.frame), privacy: .private)"
         )
         // рамку окна под чужим окном пересчитает трекер, здесь только полноэкранный случай.
         // сравнивать размеры бесполезно: они расходятся ровно тогда, когда подстроиться и надо
@@ -447,29 +357,26 @@ final class OverlayController {
             window.setFrame(target.frame, display: true)
             window.view.render()
         }
-        // нотификация приходит и на появление иконки в Dock, и на подключение мыши,
-        // а перезапуск потока нужен, только если сменилось то, что задано в его конфигурации
-        guard let captureRequest,
-              displayProfile(captureRequest.displayID) != captureProfile else { return }
-        restartCapture()
+        configureCapture()
     }
 
     @objc private func pause() {
-        guard !isPaused, currentPlugin != nil else { return }
+        guard !isPaused else { return }
         Log.overlay.info("pausing: screen asleep")
         isPaused = true
         stopTicking()
-        stopCapture()
+        capture?.pause()
     }
 
     @objc private func resume() {
         guard isPaused else { return }
         Log.overlay.info(
-            "resuming: window \(String(describing: self.window?.frame), privacy: .public)"
+            "resuming: window \(String(describing: self.window?.frame), privacy: .private)"
         )
         isPaused = false
         setAnimating(currentPlugin?.isAnimated ?? false)
-        restartCapture()
+        configureCapture()
+        capture?.resume()
     }
 
     @objc private func reduceMotionDidChange() {
@@ -480,7 +387,6 @@ final class OverlayController {
     /// и захвата, поэтому пересобираем оба
     @objc private func powerStateDidChange() {
         setAnimating(currentPlugin?.isAnimated ?? false)
-        guard captureRequest != nil else { return }
-        restartCapture()
+        configureCapture()
     }
 }

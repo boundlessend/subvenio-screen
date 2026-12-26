@@ -106,9 +106,12 @@ struct PresetsSettings: View {
 
     private func install(_ providers: [NSItemProvider]) {
         for provider in providers {
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                guard let url else { return }
+            _ = provider.loadObject(ofClass: URL.self) { url, error in
                 Task { @MainActor in
+                    guard let url, url.isFileURL else {
+                        outcome = error?.localizedDescription ?? String(localized: "Could not read the dropped folder URL.")
+                        return
+                    }
                     do {
                         try effects.installDropped(url)
                         outcome = String(

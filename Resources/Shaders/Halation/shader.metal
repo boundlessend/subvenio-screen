@@ -11,7 +11,9 @@ fragment float4 overlay_fragment(VertexOut in [[stage_in]],
     // радиус задан в точках и переводится в кадр захвата: в долях кадра кольцо
     // выходило овалом на широком экране, а на мониторе другой плотности ореол
     // менял размер вместе с числом пикселей
+    if (strength == 0.0 || threshold >= 1.0) { return float4(base, 1.0); }
     float3 glow = float3(0.0);
+    #pragma clang loop unroll(full)
     for (int i = 0; i < 12; i++) {
         float angle = float(i) * 0.5236;
         float radius = (14.0 + 24.0 * float(i % 3)) * u.scale;

@@ -141,7 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // выключенный эффект это тот же телевизор с пустым экраном, а не полупрозрачная
         // иконка: прозрачность на macOS читается как «недоступно», а не как «выключено»
         let image = effects.status == nil
-            ? NSImage(named: effects.isEnabled ? "MenuBarIcon" : "MenuBarIconOff")
+            ? NSImage(named: effects.isActive ? "MenuBarIcon" : "MenuBarIconOff")
             : NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)
         image?.isTemplate = true
         // разницу между залитым и пустым экраном VoiceOver не видит: состояние
@@ -155,7 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let status = effects.status {
             return String(format: String(localized: "Subvenio Screen: %@"), status.title)
         }
-        return effects.isEnabled
+        return effects.isActive
             ? String(localized: "Subvenio Screen: effect on")
             : String(localized: "Subvenio Screen: effect off")
     }
@@ -299,7 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
 
         let toggle = NSMenuItem(
-            title: effects.isEnabled
+            title: effects.isActive
                 ? String(localized: "Turn Effect Off")
                 : String(localized: "Turn Effect On"),
             action: #selector(toggleEffect),

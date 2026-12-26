@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import KeyboardShortcuts
 import SwiftUI
 import UniformTypeIdentifiers
@@ -232,7 +233,10 @@ struct EffectSettings: View {
         EffectPreview(
             plugin: plugin,
             parameters: effects.parameters(for: plugin),
-            failure: $shaderFailure
+            failure: Binding(
+                get: { shaderFailure },
+                set: { if effects.selectedPlugin == plugin { shaderFailure = $0 } }
+            )
         )
         .frame(width: 240, height: 138)
         .id(plugin.identifier)

@@ -37,7 +37,7 @@ final class PluginWatcher {
             0.3,
             FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents)
         ) else {
-            Log.plugins.error("could not watch \(directory.path, privacy: .public)")
+            Log.plugins.error("could not watch \(directory.path, privacy: .private)")
             return
         }
         FSEventStreamSetDispatchQueue(stream, .main)

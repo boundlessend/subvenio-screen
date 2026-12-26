@@ -74,19 +74,21 @@ Sources/            Swift, one file per concern
   Overlay           overlay window, Metal view, effect lifecycle
   Renderer          Metal device, the draw call, the display link
   Gamma             level 1 backend
-  Capture           level 3 backend
+  Capture           ScreenCaptureKit and Metal texture lifetime
+  CaptureSession    serial stream changes, cancellation and pending frames
   Displays          display identity and the list settings picks from
   Permissions       Screen Recording onboarding and alerts
   Shortcuts         the two global hotkeys and the default combination
   LaunchAtLogin     registration through SMAppService
   Updates           the release check and its interval
-  ShaderPlugin      manifest model, validation, loader and installer
+  ShaderPlugin      manifest model, validation and folder import
+  BundledPlugins    verified upgrades of bundled presets
   ShaderPipeline    uniform layout, shader prelude, runtime compilation
   PluginWatcher     FSEvents watch over the plugin folder
   WindowTracking    window-scoped mode
   FullScreen        full screen video: the space probe and the playback check
   Logging           os.Logger categories
-Tests/              pure transforms, preset installation, bundled shaders
+Tests/              preset upgrades, capture lifecycle, rendering and pixel checks
 Resources/Shaders/  bundled presets
 assets/             images used by the README
 scripts/            release packaging and the CI changelog check
@@ -94,13 +96,20 @@ project.yml         XcodeGen project definition
 Signing.xcconfig    signing defaults, overridable locally
 ```
 
-Rendering is verified by eye and by the system rather than by unit tests: window
+The tests render small synthetic textures on Metal. Check system integration separately: window
 geometry through `CGWindowListCopyWindowInfo`, gamma through
 `CGGetDisplayTransferByTable`, capture through the app's own log output:
 
 ```sh
 log stream --info --debug --predicate 'subsystem == "dev.boundlessend.SubvenioScreen"'
 ```
+
+Use Instruments with Points of Interest for a Release build. Compare the effect
+request with the first presented frame, drawable wait, GPU duration, capture
+drops and stream starts or updates. Use the same display, power mode and input
+sequence for each run. Report physical footprint separately from Metal allocations.
+The window mode still captures the full display and clips the overlay to the
+intersection of the tracked window and the display with the largest overlap.
 
 One trap worth knowing: the overlay window sets `sharingType = .none`, so a
 screenshot may or may not show the effect depending on the version of macOS, and
@@ -129,7 +138,13 @@ left exactly as it is, and one that is gone stays gone - deleting a preset is a
 decision, not an accident to repair. "Restore bundled presets" in settings puts
 them all back regardless. The folder is watched, so a new or edited preset is
 picked up without a restart, and an edit to the preset currently on screen
-restarts the effect on the new version.
+restarts the effect on the new version. Removing the active preset or breaking
+its manifest turns the effect off. After correcting the file, enable it manually.
+
+Slider values are stored by parameter name and clamped to the current range.
+Old positional values are migrated only for a matching bundled parameter order.
+Without that reference, the old array stays on disk until a new adjustment or
+reset and the sliders start at their declared defaults.
 
 A preset is a folder with `manifest.json` and, for levels 2 and 3,
 `shader.metal`:
@@ -154,7 +169,7 @@ A preset is a folder with `manifest.json` and, for levels 2 and 3,
 }
 ```
 
-Parameter names must be plain identifiers, `min` must be below `max`, and the
+Parameter names must be unique plain identifiers, `min` must be below `max`, and the
 default must lie between them: the name becomes a shader macro and the range
 becomes a slider, so both are validated before anything is compiled.
 
@@ -212,7 +227,7 @@ Level 2 shaders must output premultiplied alpha. Level 3 shaders receive the
 captured frame as `texture2d<float> source [[texture(0)]]` and return opaque
 pixels.
 
-Level 1 presets carry a `gamma` section instead of a shader:
+Level 1 presets carry a `gamma` section and accept no sliders:
 
 ```json
 {

@@ -1,5 +1,6 @@
 import AppKit
 import Metal
+import os
 import QuartzCore
 
 enum RenderError: LocalizedError {
@@ -25,6 +26,18 @@ enum RenderError: LocalizedError {
 final class OverlayRenderer {
     let device: MTLDevice
     private let queue: MTLCommandQueue
+    private let submissions = DispatchQueue(label: "dev.boundlessend.SubvenioScreen.render", qos: .userInteractive)
+
+    // команды владеют снимком параметров и ресурсами Metal. AppKit на очереди рендера не вызывается
+    private struct Frame: @unchecked Sendable {
+        let layer: CAMetalLayer
+        let pipeline: MTLRenderPipelineState
+        let uniforms: Uniforms
+        let source: MTLTexture?
+        let completion: @Sendable () -> Void
+    }
+
+    private let frames = OSAllocatedUnfairLock(initialState: LatestFrameQueue<Frame>())
 
     init() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
@@ -40,6 +53,7 @@ final class OverlayRenderer {
     /// подгоняет слой под размер в точках и рисует кадр.
     /// completion зовётся, когда GPU закончил работу с кадром: раньше отпускать
     /// текстуру захвата нельзя, её поверхность вернётся в пул под следующий кадр
+    @MainActor
     func draw(
         in layer: CAMetalLayer,
         pipeline: MTLRenderPipelineState,
@@ -57,8 +71,8 @@ final class OverlayRenderer {
             layer.contentsScale = scale
             layer.drawableSize = drawableSize
         }
-        draw(
-            in: layer,
+        let frame = Frame(
+            layer: layer,
             pipeline: pipeline,
             uniforms: uniforms(
                 resolution: layer.drawableSize,
@@ -70,20 +84,35 @@ final class OverlayRenderer {
             source: source,
             completion: completion
         )
+        let result = frames.withLock { $0.submit(frame) }
+        result.replaced?.completion()
+        if result.start { submit(frame) }
     }
 
-    private func draw(
-        in layer: CAMetalLayer,
-        pipeline: MTLRenderPipelineState,
-        uniforms: Uniforms,
-        source: MTLTexture?,
-        completion: @escaping @Sendable () -> Void
-    ) {
+    private func submit(_ frame: Frame) {
+        submissions.async { [self] in
+            encode(frame) {
+                frame.completion()
+                if let pending = self.frames.withLock({ $0.finish() }) {
+                    self.submit(pending)
+                }
+            }
+        }
+    }
+
+    private func encode(_ frame: Frame, completion: @escaping @Sendable () -> Void) {
         // autoreleasepool вокруг кадра: без него drawable живут до конца витка
         // runloop, и на нескольких слоях сразу пул упирается сам в себя
         autoreleasepool {
-            guard let drawable = layer.nextDrawable(),
+            let trace = RenderMetrics.log.signpostsEnabled
+            let start = trace ? CACurrentMediaTime() : 0
+            let next = frame.layer.nextDrawable()
+            if trace {
+                os_signpost(.event, log: RenderMetrics.log, name: "Drawable wait", "ms %.3f", (CACurrentMediaTime() - start) * 1000)
+            }
+            guard let drawable = next,
                   let buffer = queue.makeCommandBuffer() else {
+                RenderMetrics.event("Drawable unavailable")
                 completion()
                 return
             }
@@ -98,16 +127,25 @@ final class OverlayRenderer {
                 completion()
                 return
             }
-            encoder.setRenderPipelineState(pipeline)
-            var uniforms = uniforms
+            encoder.setRenderPipelineState(frame.pipeline)
+            var uniforms = frame.uniforms
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
-            if let source {
+            if let source = frame.source {
                 encoder.setFragmentTexture(source, index: 0)
             }
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             encoder.endEncoding()
 
-            buffer.addCompletedHandler { _ in completion() }
+            if trace {
+                drawable.addPresentedHandler { _ in RenderMetrics.event("Presented") }
+            }
+            buffer.addCompletedHandler { command in
+                if trace {
+                    let duration = (command.gpuEndTime - command.gpuStartTime) * 1000
+                    os_signpost(.event, log: RenderMetrics.log, name: "GPU frame", "ms %.3f", duration)
+                }
+                completion()
+            }
             buffer.present(drawable)
             buffer.commit()
         }

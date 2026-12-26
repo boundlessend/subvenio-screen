@@ -45,8 +45,8 @@ func gammaPreviewImage(_ settings: GammaSettings, source: CGImage) -> CGImage? {
 /// показывает выбранный пресет на образце: уровень 1 пересчитанной картинкой,
 /// уровни 2 и 3 тем же шейдером и тем же слоем Metal, что и настоящий эффект
 final class PreviewView: NSView {
-    /// один рендерер на все превью: девайс и очередь команд не зависят от пресета
-    private static let renderer = try? OverlayRenderer()
+    /// при смене пресета два превью живут одновременно, очередь кадров у каждого своя
+    private let renderer = try? OverlayRenderer()
     /// тот же кеш, что у оверлея: возврат к уже виденному пресету не компилирует
     /// его заново, а включение эффекта поднимает готовый пайплайн из превью
     /// превью маленькое, поэтому половина частоты дисплея незаметна, а стоит вдвое дешевле
@@ -62,6 +62,8 @@ final class PreviewView: NSView {
     private var sampleTexture: MTLTexture?
     private var plugin: ShaderPlugin?
     private var parameters: [Float] = []
+    private var compilation: Task<Void, Never>?
+    private var cadence = FrameCadence()
     private var tickLink: CADisplayLink?
     private var startTime = CACurrentMediaTime()
 
@@ -69,7 +71,7 @@ final class PreviewView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
 
-        metalLayer.device = Self.renderer?.device
+        metalLayer.device = renderer?.device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.isOpaque = false
@@ -120,8 +122,11 @@ final class PreviewView: NSView {
     /// равенство здесь по содержимому, а не по идентификатору: правку шейдера на диске
     /// видно только так, и ShaderPlugin для того и Equatable
     func show(plugin: ShaderPlugin, parameters: [Float]) {
+        guard plugin != self.plugin || parameters != self.parameters else { return }
         self.parameters = parameters
         if plugin != self.plugin {
+            compilation?.cancel()
+            cadence = FrameCadence(plugin: plugin)
             self.plugin = plugin
             startTime = CACurrentMediaTime()
             rebuild(for: plugin)
@@ -141,24 +146,35 @@ final class PreviewView: NSView {
             onFailure?(nil)
         case .overlay, .capture:
             layer?.contents = sample
-            pipeline = makePreviewPipeline(for: plugin)
-            metalLayer.isHidden = pipeline == nil
+            pipeline = nil
+            metalLayer.isHidden = true
+            guard let device = renderer?.device else {
+                onFailure?(RenderError.metalUnavailable.localizedDescription)
+                return
+            }
+            compilation = Task { [weak self] in
+                do {
+                    let pipeline = try await PipelineCache.shared.pipeline(for: plugin, device: device)
+                    guard let self, !Task.isCancelled, self.plugin == plugin else { return }
+                    self.pipeline = pipeline
+                    self.metalLayer.isHidden = false
+                    self.onFailure?(nil)
+                    self.setAnimating(plugin.isAnimated)
+                    self.render()
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    self?.onFailure?(error.localizedDescription)
+                }
+            }
         }
     }
 
-    /// битый пользовательский шейдер не должен ронять окно настроек: превью остаётся
-    /// чистым образцом, а ошибка компиляции уходит наверх и показывается рядом с ним
-    private func makePreviewPipeline(for plugin: ShaderPlugin) -> MTLRenderPipelineState? {
-        guard let device = Self.renderer?.device else { return nil }
-        do {
-            let pipeline = try PipelineCache.shared.pipeline(for: plugin, device: device)
-            onFailure?(nil)
-            return pipeline
-        } catch {
-            Log.overlay.error("preview pipeline failed: \(error.localizedDescription)")
-            onFailure?(error.localizedDescription)
-            return nil
-        }
+    func stop() {
+        compilation?.cancel()
+        plugin = nil
+        onFailure = nil
+        setAnimating(false)
+        sampleTexture = nil
     }
 
     /// уровень 3 читает картинку под собой, поэтому образец нужен ему текстурой.
@@ -194,22 +210,26 @@ final class PreviewView: NSView {
         render()
     }
 
-    private func render() {
+    private func render(tick: Bool = false) {
         guard let plugin, plugin.manifest.level != .gammaLUT,
-              let renderer = Self.renderer,
+              let renderer,
               let pipeline,
               let scale = window?.backingScaleFactor,
               bounds.width > 0, bounds.height > 0 else { return }
 
+        let time = tickLink == nil ? 0 : (CACurrentMediaTime() - startTime).truncatingRemainder(dividingBy: 86_400)
+        guard cadence.shouldDraw(time: time, force: !tick) else { return }
+        let source = plugin.manifest.level == .capture ? texture(for: renderer.device) : nil
+        guard source != nil || plugin.manifest.level != .capture else { return }
         renderer.draw(
             in: metalLayer,
             pipeline: pipeline,
             size: bounds.size,
             scale: scale,
-            time: CACurrentMediaTime() - startTime,
+            time: time,
             sourceRect: CGRect(x: 0, y: 0, width: 1, height: 1),
             parameters: parameters,
-            source: plugin.manifest.level == .capture ? texture(for: renderer.device) : nil,
+            source: source,
             // образец живёт всё время работы окна: держать его до конца кадра незачем
             completion: {}
         )
@@ -221,7 +241,7 @@ final class PreviewView: NSView {
     /// превью крутилось бы вхолостую. состояние сверяется, потому что обновление
     /// приходит на каждое движение ползунка
     private func setAnimating(_ animating: Bool) {
-        let wanted = animating
+        let wanted = animating && pipeline != nil
             && NSApp.isActive
             && window?.occlusionState.contains(.visible) == true
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -240,7 +260,7 @@ final class PreviewView: NSView {
     }
 
     @objc private func tick() {
-        render()
+        render(tick: true)
     }
 
     @objc private func occlusionDidChange(_ notification: Notification) {
@@ -265,6 +285,10 @@ struct EffectPreview: NSViewRepresentable {
         view.onFailure = report
         view.show(plugin: plugin, parameters: parameters)
         return view
+    }
+
+    static func dismantleNSView(_ view: PreviewView, coordinator: ()) {
+        view.stop()
     }
 
     func updateNSView(_ view: PreviewView, context: Context) {

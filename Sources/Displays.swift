@@ -28,7 +28,7 @@ func screen(for displayID: CGDirectDisplayID) -> NSScreen? {
 /// нужен оконному режиму, где дисплей задаёт само окно, а не выбор в настройках:
 /// иначе доли кадра считались бы от чужого экрана и уходили за пределы [0, 1]
 func screen(containing frame: CGRect) -> NSScreen? {
-    NSScreen.screens.max { left, right in
+    NSScreen.screens.filter { $0.frame.intersection(frame).area > 0 }.max { left, right in
         left.frame.intersection(frame).area < right.frame.intersection(frame).area
     }
 }

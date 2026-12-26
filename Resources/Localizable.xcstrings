@@ -78,6 +78,50 @@
         }
       }
     },
+    "%@: could not read folder - %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@: не удалось прочитать папку - %@"
+          }
+        }
+      }
+    },
+    "%@: could not read shader.metal - %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@: не удалось прочитать shader.metal - %@"
+          }
+        }
+      }
+    },
+    "%@: duplicate parameter name \"%@\"": {
+      "extractionState": "manual",
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@: имя параметра «%@» повторяется"
+          }
+        }
+      }
+    },
+    "%@: level 1 does not support parameters": {
+      "extractionState": "manual",
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@: уровень 1 не поддерживает параметры"
+          }
+        }
+      }
+    },
     "%@: level 1 needs a gamma section in the manifest": {
       "extractionState": "manual",
       "localizations": {
@@ -408,6 +452,17 @@
         }
       }
     },
+    "Could not read the dropped folder URL.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось получить адрес перетянутой папки."
+          }
+        }
+      }
+    },
     "Created \"%@\" and showed it in Finder.": {
       "extractionState": "manual",
       "localizations": {
@@ -480,7 +535,7 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Монитор:"
+            "value": "Дисплей:"
           }
         }
       }
@@ -1328,6 +1383,17 @@
           "stringUnit": {
             "state": "translated",
             "value": "Комбинация клавиш: %@, в настройках её можно сменить."
+          }
+        }
+      }
+    },
+    "The overlay could not be excluded from capture. Try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось исключить слой эффекта из захвата. Попробуйте ещё раз."
           }
         }
       }

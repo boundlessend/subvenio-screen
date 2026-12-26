@@ -71,6 +71,13 @@ targets:
     # применил бы гамму и повесил иконку в меню-баре прямо во время прогона
     sources:
       - Tests
+      - Sources/BundledPlugins.swift
+      - Sources/Capture.swift
+      - Sources/CaptureSession.swift
+      - Sources/Overlay.swift
+      - Sources/Renderer.swift
+      - Sources/WindowTracking.swift
+      - Sources/PluginSettings.swift
       - Sources/Displays.swift
       - Sources/Gamma.swift
       - Sources/Logging.swift
