@@ -4,6 +4,27 @@ Notable changes per release. Versions follow [SemVer](https://semver.org), and
 every release from 1.1.0 on ships as a disk image on the
 [Releases](https://github.com/boundlessend/subvenio-screen/releases) page.
 
+## 2.1.1
+
+### Fixed
+
+- Switching presets or waking the Mac no longer brings back an old capture
+  session. The last frame is kept when the renderer is busy.
+- Updates protect edited presets. Sliders follow parameter names when a preset
+  changes. Older values migrate when the bundled parameter order matches.
+- The overlay stops when its preset disappears and stays inside the selected
+  display when a window straddles two screens.
+- 1-bit Dither keeps pure white backgrounds white.
+
+### Performance
+
+- Film Grain and Dust & Scratches skip duplicate frames. Halation skips
+  unnecessary samples when the glow is off.
+- Metal compilation and drawable waits run off the main thread. Capture uses
+  four buffers at up to 60 fps and keeps five at higher rates.
+- Closing settings releases the preview. Changing capture quality or cursor
+  visibility updates the running stream in place.
+
 ## 2.1.0
 
 ### Added
